@@ -1,0 +1,84 @@
+# 毎晩21時に、その日の話題（Googleの急上昇ワード・Yahoo!ニュース）からAIがThreadsの投稿を書き、
+# 「明日の分」として threads/queue/ に入れる（画像つき）。投稿は post-threads.yml が8時と19時に出す
+# 明日の朝までに中身を見て、気に入らなければファイルを消したり書き換えたりできる
+# ジャンル・口調・誘導リンクは threads/config.json で変える
+name: Threadsの投稿をAIで作る
+
+on:
+  schedule:
+    # 12:00 UTC = 21:00 JST
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "どう動かしますか"
+        type: choice
+        default: "明日の分を作る"
+        options:
+          - "明日の分を作る"
+          - "お試し（作った文章を表示するだけ・保存しない）"
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: post-threads
+  cancel-in-progress: false
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 画像づくりの準備（日本語フォントとPillow）
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-noto-cjk > /dev/null
+          pip install -q pillow
+
+      - name: AIで投稿を作る
+        id: gen
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          THREADS_ERROR_FILE: ${{ runner.temp }}/gen_error.txt
+          MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$MODE" = "お試し（作った文章を表示するだけ・保存しない）" ]; then
+            python3 scripts/generate_threads.py --dry-run
+          else
+            python3 scripts/generate_threads.py
+          fi
+
+      - name: GitHubに保存
+        if: steps.gen.outputs.made != ''
+        run: |
+          git config user.name "threads-auto-poster"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A threads/queue threads/state.json
+          git commit -m "Threadsの投稿をAIで作成: ${{ steps.gen.outputs.made }}本"
+          git pull --rebase
+          git push
+
+      - name: 失敗したらお知らせ
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ERR_FILE: ${{ runner.temp }}/gen_error.txt
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          LABEL="Threads投稿エラー"
+          gh label create "$LABEL" --color B60205 --description "Threadsの自動投稿が失敗しました" 2>/dev/null || true
+          ERR="（詳しくは実行ログを見てください）"
+          [ -f "$ERR_FILE" ] && ERR=$(cat "$ERR_FILE")
+          MSG="Threadsの投稿をAIで作るのに失敗しました。明日の分が空のときは、投稿の時間に文章だけでもう一度作ろうとします。"$'\n\n'"**エラーの内容**"$'\n'"\`\`\`"$'\n'"$ERR"$'\n'"\`\`\`"$'\n\n'"実行ログ: $RUN_URL"
+          NUM=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
+          if [ -n "$NUM" ]; then gh issue comment "$NUM" --body "$MSG"
+          else gh issue create --title "【要対応】Threadsの投稿づくりが失敗しました" --label "$LABEL" \
+            --body "$MSG"$'\n\n'"直したら、このお知らせは「Close issue」で閉じてください。"; fi

@@ -1,0 +1,127 @@
+# あなたの Threads に、毎日 8時と19時に1本ずつ投稿する
+# 文章は threads/queue/ に .txt で入れる。同じ名前の .jpg / .png を置くと画像つきになる
+# ファイル名の頭に日付（2026-12-10_xxx.txt）をつけると、その日になるまで投稿しない
+# 本命は外のタイマー（cron-job.org）からの「timer」呼び出し、下の schedule は予備
+name: Threadsの自動投稿
+
+on:
+  schedule:
+    # GitHubの時刻はUTC。23:10 UTC = 8:10 JST（朝の予備）
+    - cron: "10 23 * * *"
+    # 10:10 UTC = 19:10 JST（夜の予備）
+    - cron: "10 10 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "どう動かしますか"
+        type: choice
+        default: "確認だけ（投稿しない）"
+        options:
+          - "確認だけ（投稿しない）"
+          - "1本投稿する（日付が先でも今すぐ）"
+          - "timer"
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: post-threads
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 50
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Threadsに1本投稿
+        id: post
+        env:
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          THREADS_IMAGE_BASE: ${{ vars.THREADS_IMAGE_BASE }}
+          THREADS_ERROR_FILE: ${{ runner.temp }}/threads_error.txt
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          NOW=$(TZ=Asia/Tokyo date +%H%M)
+          # 予備の合図が遅れて夜中や早朝に届いたときは投稿しない（8:00より前は何もしない）
+          if [ "$EVENT" = "schedule" ] && [ "$NOW" -lt 800 ]; then
+            echo "予備の合図が日本時間 $(TZ=Asia/Tokyo date +%H:%M) に届いたので、8:00より前のため投稿しません"
+            exit 0
+          fi
+          # 時間で動く投稿は「朝の枠（〜18:59）」「夜の枠（19:00〜）」それぞれ1本まで
+          if [ "$EVENT" = "schedule" ] || [ "$MODE" = "timer" ]; then
+            D=$(TZ=Asia/Tokyo date +%Y-%m-%d)
+            if [ "$NOW" -lt 1900 ]; then
+              SINCE="${D}T00:00:00+09:00"; SLOT="朝"
+            else
+              SINCE="${D}T19:00:00+09:00"; SLOT="夜"
+            fi
+            if git log --since="$SINCE" --format=%s | grep -q "^Threadsに自動投稿"; then
+              echo "今日の${SLOT}の枠はすでに投稿済みなので、投稿しません"
+              exit 0
+            fi
+            # 今日出せる文章がないとき（夜のAI作成が失敗した等）は、その場で文章だけ1本作る
+            if python3 scripts/post_threads.py --check | grep -q "今出せる文章がない"; then
+              echo "今日出せる文章がないので、AIでその場で1本作ります（画像なし）"
+              THREADS_DAYS_AHEAD=0 THREADS_NO_IMAGE=1 python3 scripts/generate_threads.py || true
+            fi
+            python3 scripts/post_threads.py --scheduled
+          elif [ "$MODE" = "1本投稿する（日付が先でも今すぐ）" ]; then
+            python3 scripts/post_threads.py --post
+          else
+            python3 scripts/post_threads.py --check
+          fi
+
+      - name: GitHubに保存（投稿済みフォルダへ移動）
+        if: steps.post.outputs.posted != ''
+        run: |
+          git config user.name "threads-auto-poster"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A threads/queue threads/posted threads/state.json
+          git commit -m "Threadsに自動投稿: ${{ steps.post.outputs.posted }}"
+          git pull --rebase
+          git push
+
+      - name: 投稿待ちが残り4本を切ったらお知らせ
+        if: steps.post.outputs.posted != '' && fromJSON(steps.post.outputs.remaining) < 4
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REMAINING: ${{ steps.post.outputs.remaining }}
+          POSTED: ${{ steps.post.outputs.posted }}
+          LINK: ${{ steps.post.outputs.permalink }}
+        run: |
+          LABEL="Threads残りわずか"
+          gh label create "$LABEL" --color D4AF37 --description "Threadsの投稿待ちが少なくなっています" 2>/dev/null || true
+          MSG="Threadsの投稿待ち（threads/queue/）が残り **${REMAINING}本** です。1日2本出るので、早めに追加してください。"$'\n\n'"今回投稿したもの: \`$POSTED\` ${LINK}"
+          NUM=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
+          if [ -n "$NUM" ]; then gh issue comment "$NUM" --body "$MSG"
+          else gh issue create --title "【要対応】Threadsの投稿待ちが残り${REMAINING}本です" --label "$LABEL" \
+            --body "$MSG"$'\n\n'"追加したら、このお知らせは「Close issue」で閉じてください。"; fi
+
+      - name: 失敗したらお知らせ（文章は投稿待ちに残したまま）
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ERR_FILE: ${{ runner.temp }}/threads_error.txt
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          LABEL="Threads投稿エラー"
+          gh label create "$LABEL" --color B60205 --description "Threadsの自動投稿が失敗しました" 2>/dev/null || true
+          ERR="（詳しくは実行ログを見てください）"
+          [ -f "$ERR_FILE" ] && ERR=$(cat "$ERR_FILE")
+          MSG="$(date -u -d '+9 hours' '+%Y年%m月%d日 %H:%M') のThreads自動投稿が失敗しました。文章は投稿待ちに残っているので、直したら次の枠で投稿されます。"$'\n\n'"**エラーの内容**"$'\n'"\`\`\`"$'\n'"$ERR"$'\n'"\`\`\`"$'\n\n'"トークンの期限切れ（約60日）の場合は、新しいトークンを Secrets の THREADS_ACCESS_TOKEN に入れ直してください。"$'\n\n'"実行ログ: $RUN_URL"
+          NUM=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number')
+          if [ -n "$NUM" ]; then gh issue comment "$NUM" --body "$MSG"
+          else gh issue create --title "【要対応】Threadsの自動投稿が失敗しました" --label "$LABEL" \
+            --body "$MSG"$'\n\n'"直したら、このお知らせは「Close issue」で閉じてください。"; fi
